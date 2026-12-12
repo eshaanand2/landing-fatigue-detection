@@ -1066,6 +1066,7 @@ print("Data Leakage Impact")
 print(f"Naive (Leaky) KFold Balanced Accuracy: {mean_naive:.4f} ± {std_naive:.4f}")
 print(f"Correct GroupKFold Balanced Accuracy:  {mean_grouped:.4f} ± {std_grouped:.4f}")
 print(f"Leakage Inflation Delta:              +{(mean_naive - mean_grouped):.4f}")
+print(SLH_metadata_right[SLH_metadata_right["sub"] == 5].to_string())
 
 # original RF pipeline (NOT USING ANYMORE)
 
@@ -1272,7 +1273,6 @@ param_grid_svm = {
     "classifier__C": [0.01, 0.1, 1, 10],
     "classifier__kernel": ["linear"],
     "classifier__class_weight": [None, "balanced"],
-    "classifier__probability": [False]
 }
 
 results_file_svm = f"{BASE}/data_processed/svm_results.pkl"
@@ -1562,12 +1562,25 @@ model_configs = {
     "Random Forest": (forest_pipeline, param_grid_rf)
 }
 
+ablation_cache_file = f"{BASE}/data_processed/ablation_cache.pkl"
+if os.path.exists(ablation_cache_file):
+    print("Loading saved ablation results...")
+    ablation_cache = joblib.load(ablation_cache_file)
+else:
+    ablation_cache = {}
+
 all_ablation_results = []
 for model_name, (pipeline, param_grid) in model_configs.items():
     print(f"currently running {model_name}")
 
     for group_name, group_feats in feature_groups.items():
         if not group_feats:
+            continue
+
+        cache_key = (model_name, group_name)
+        if cache_key in ablation_cache:
+            print(f"  cached: {model_name} / {group_name}")
+            all_ablation_results.append(ablation_cache[cache_key])
             continue
 
         X_subset = X[group_feats]
@@ -1579,12 +1592,16 @@ for model_name, (pipeline, param_grid) in model_configs.items():
         bal_acc = balanced_accuracy_score(y_true, y_pred)
         roc_auc = roc_auc_score(y_true, y_prob)
 
-        all_ablation_results.append({
+        result = {
             "Model": model_name,
             "Feature group": group_name,
             "Balanced accuracy": round(bal_acc, 4),
             "ROC-AUC": round(roc_auc, 4)
-        })
+        }
+        all_ablation_results.append(result)
+
+        ablation_cache[cache_key] = result
+        joblib.dump(ablation_cache, ablation_cache_file)
 
 master_ablation_df = pd.DataFrame(all_ablation_results)
 print(master_ablation_df)
