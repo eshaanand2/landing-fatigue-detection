@@ -9,6 +9,8 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 from scipy.io import loadmat
 import joblib
+import sys
+import subprocess
 
 from sklearn.model_selection import GroupKFold, GridSearchCV, KFold, cross_validate
 from sklearn.pipeline import Pipeline
@@ -27,6 +29,7 @@ from sklearn.metrics import (
     classification_report,
     make_scorer
 )
+from sklearn.base import clone
 
 BASE = str(Path(__file__).resolve().parent) + "/"
 
@@ -1263,6 +1266,13 @@ print("\nClassification Report:\n", classification_report(all_y_true_lr, all_y_p
 roc_auc = roc_auc_score(all_y_true_lr, all_y_prob_lr)
 print(f"Global ROC-AUC: {roc_auc:.4f}")
 
+results_file_lr = f"{BASE}/data_processed/lr_results.pkl"
+joblib.dump(
+    (scores_lr, all_y_true_lr, all_y_pred_lr, all_y_prob_lr, lr_coefs),
+    results_file_lr,
+)
+print(f"saved {results_file_lr}")
+
 svm_pipeline = Pipeline([
     ("imputer", SimpleImputer(strategy="median")),
     ("scaler", StandardScaler()),
@@ -1334,6 +1344,336 @@ print("Confusion Matrix:\n", confusion_matrix(all_y_true_rf, all_y_pred_rf))
 print("\nClassification Report:\n", classification_report(all_y_true_rf, all_y_pred_rf))
 roc_auc = roc_auc_score(all_y_true_rf, all_y_prob_rf)
 print(f"Global ROC-AUC: {roc_auc:.4f}")
+
+base_dir = Path(BASE) if "BASE" in globals() else Path(__file__).resolve().parent
+tables_dir = base_dir / "data_processed" / "paper_tables"
+tables_dir.mkdir(parents=True, exist_ok=True)
+table2_path = tables_dir / "table2_leakage_comparison.csv"
+
+
+def eval_split_strategy(estimator, X_data, y_data, splitter, groups=None):
+  """Run out-of-fold evaluation for a given splitter (KFold or GroupKFold)."""
+  X_df = pd.DataFrame(X_data).reset_index(drop=True)
+  y_arr = np.asarray(y_data).ravel()
+  g_arr = np.asarray(groups).ravel() if groups is not None else None
+
+  oof_pred = np.zeros(len(y_arr), dtype=int)
+  oof_prob = np.full(len(y_arr), np.nan, dtype=float)
+
+  split_iter = (
+      splitter.split(X_df, y_arr, g_arr)
+      if isinstance(splitter, GroupKFold)
+      else splitter.split(X_df, y_arr)
+  )
+
+  for tr_idx, te_idx in split_iter:
+    model = clone(estimator)
+    model.fit(X_df.iloc[tr_idx], y_arr[tr_idx])
+    oof_pred[te_idx] = model.predict(X_df.iloc[te_idx])
+    if hasattr(model, "predict_proba"):
+      oof_prob[te_idx] = model.predict_proba(X_df.iloc[te_idx])[:, 1]
+    elif hasattr(model, "decision_function"):
+      oof_prob[te_idx] = model.decision_function(X_df.iloc[te_idx])
+
+  bal_acc = float(balanced_accuracy_score(y_arr, oof_pred))
+  roc_auc = (
+      float(roc_auc_score(y_arr, oof_prob))
+      if not np.isnan(oof_prob).any()
+      else np.nan
+  )
+  return bal_acc, roc_auc
+
+leakage_models = []
+if "linear_pipeline" in globals():
+  leakage_models.append(("Logistic Regression", linear_pipeline))
+if "svm_pipeline" in globals():
+  leakage_models.append((
+      "Linear SVM",
+      Pipeline([
+          ("imputer", SimpleImputer(strategy="median")),
+          ("scaler", StandardScaler()),
+          ("classifier", SVC(C=1.0, kernel="linear", probability=True, random_state=42)),
+      ]),
+  ))
+if "forest_pipeline" in globals():
+  leakage_models.append(("Random Forest", forest_pipeline))
+
+if not leakage_models:
+  leakage_models.append((
+      "Logistic Regression",
+      Pipeline([
+          ("imputer", SimpleImputer(strategy="median")),
+          ("scaler", StandardScaler()),
+          ("classifier", LogisticRegression(max_iter=5000, random_state=42)),
+      ]),
+  ))
+
+trial_cv = KFold(n_splits=5, shuffle=True, random_state=42)
+grouped_cv = GroupKFold(n_splits=5)
+
+leakage_rows = []
+for model_name, est in leakage_models:
+  trial_ba, trial_auc = eval_split_strategy(est, X, y, trial_cv, groups=None)
+  grp_ba, grp_auc = eval_split_strategy(est, X, y, grouped_cv, groups=groups)
+
+  leakage_rows.append({
+      "Model": model_name,
+      "Trial_Split_Bal_Acc": round(trial_ba, 4),
+      "Grouped_Split_Bal_Acc": round(grp_ba, 4),
+      "Bal_Acc_Inflation": round(trial_ba - grp_ba, 4),
+      "Trial_Split_ROC_AUC": round(trial_auc, 4) if pd.notna(trial_auc) else np.nan,
+      "Grouped_Split_ROC_AUC": round(grp_auc, 4) if pd.notna(grp_auc) else np.nan,
+      "ROC_AUC_Inflation": (
+          round(trial_auc - grp_auc, 4)
+          if (pd.notna(trial_auc) and pd.notna(grp_auc))
+          else np.nan
+      ),
+  })
+
+table2_df = pd.DataFrame(leakage_rows)
+table2_df.to_csv(table2_path, index=False)
+print(f"\nSaved {table2_path}:")
+print(table2_df.to_string(index=False))
+
+# --- Step 4: Participant Demographics & Trial Count Summary Table ---
+log_candidates = [
+    base_dir / "data_raw" / "participant_log.xlsx",
+    base_dir / "data_raw" / "participants" / "participant_log.xlsx",
+]
+log_path = next((p for p in log_candidates if p.exists()), None)
+slh_path = base_dir / "data_processed" / "slh_features.csv"
+
+if log_path is None or not slh_path.exists():
+  raise FileNotFoundError(
+      f"Missing required files: log_path={log_path}, slh_path={slh_path}"
+  )
+
+raw_log = pd.read_excel(log_path)
+plog = raw_log.iloc[1:].copy()
+plog.columns = [
+    str(val).strip() if pd.notna(val) else "" for val in raw_log.iloc[0]
+]
+
+valid_cols = [
+    str(c).strip()
+    for c in plog.columns
+    if pd.notna(c)
+    and str(c).strip() != ""
+    and str(c).strip().lower() != "nan"
+    and not str(c).strip().startswith("Unnamed")
+]
+plog = plog[valid_cols].dropna(how="all").reset_index(drop=True)
+
+plog = plog.rename(
+    columns={
+        "participants": "participant_id",
+        "group (ACLG=1 ; CG=2)": "group",
+        "Gender (female=1; male=2)": "gender",
+        "Jumping height pre fatigue (cm)": "jump_ht_pre_cm",
+        "Jumping height post fatigue (cm)": "jump_ht_post_cm",
+        "BORG CR10 pre fatigue": "borg_pre",
+        "BORG CR10 post fatigue": "borg_post",
+    }
+)
+plog["participant_id"] = plog["participant_id"].astype(str).str.strip()
+
+for col in [
+    "group",
+    "gender",
+    "Age",
+    "Height (m)",
+    "Weight (kg)",
+    "BMI",
+    "jump_ht_pre_cm",
+    "jump_ht_post_cm",
+    "borg_pre",
+    "borg_post",
+]:
+  if col in plog.columns:
+    plog[col] = pd.to_numeric(plog[col], errors="coerce")
+
+slh_df = pd.read_csv(slh_path)
+slh_df["participant_id"] = slh_df["participant_id"].astype(str).str.strip()
+active_pids = set(slh_df["participant_id"].unique())
+plog_43 = plog[plog["participant_id"].isin(active_pids)].copy()
+
+trial_counts = (
+    slh_df.groupby("participant_id")
+    .agg(
+        n_trials=("fatigued", "count"),
+        n_fatigued=(
+            "fatigued",
+            lambda s: int(pd.Series(s).astype(bool).sum()),
+        ),
+        n_nonfatigued=(
+            "fatigued",
+            lambda s: int((~pd.Series(s).astype(bool)).sum()),
+        ),
+    )
+    .reset_index()
+)
+merged_demo = plog_43.merge(trial_counts, on="participant_id", how="left")
+
+demo_rows = []
+cohort_slices = [("Overall (N=43)", merged_demo)] + [
+    (
+        "ACL Group (group=1)" if g == 1 else "Control Group (group=2)",
+        merged_demo[merged_demo["group"] == g],
+    )
+    for g in sorted(merged_demo["group"].dropna().unique())
+]
+
+for label, sub in cohort_slices:
+  n_m = int((sub["gender"] == 2).sum())
+  n_f = int((sub["gender"] == 1).sum())
+  demo_rows.append({
+      "Cohort": label,
+      "Participants": len(sub),
+      "Male / Female": f"{n_m} / {n_f}",
+      "Age (yrs)": f"{sub['Age'].mean():.1f} ± {sub['Age'].std(ddof=1):.1f}",
+      "Height (m)": (
+          f"{sub['Height (m)'].mean():.2f} ± {sub['Height (m)'].std(ddof=1):.2f}"
+      ),
+      "Weight (kg)": (
+          f"{sub['Weight (kg)'].mean():.1f} ±"
+          f" {sub['Weight (kg)'].std(ddof=1):.1f}"
+      ),
+      "BMI": f"{sub['BMI'].mean():.1f} ± {sub['BMI'].std(ddof=1):.1f}",
+      "Total Trials": int(sub["n_trials"].sum()),
+      "Fatigued / Non-Fatigued": (
+          f"{int(sub['n_fatigued'].sum())} / {int(sub['n_nonfatigued'].sum())}"
+      ),
+      "Jump Ht Pre→Post (cm)": (
+          f"{sub['jump_ht_pre_cm'].mean():.1f} →"
+          f" {sub['jump_ht_post_cm'].mean():.1f}"
+      ),
+      "BORG Pre→Post": (
+          f"{sub['borg_pre'].mean():.1f} → {sub['borg_post'].mean():.1f}"
+      ),
+  })
+
+summary_table_path = tables_dir / "table_participant_summary.csv"
+pd.DataFrame(demo_rows).to_csv(summary_table_path, index=False)
+print(f"\nsaved {summary_table_path}:")
+print(pd.DataFrame(demo_rows).to_string(index=False))
+
+figures_dir = base_dir / "figures"
+figures_dir.mkdir(parents=True, exist_ok=True)
+
+gen_fig_script = base_dir / "generate_figures.py"
+if gen_fig_script.exists():
+  print(f"\nRunning {gen_fig_script}...")
+  subprocess.run([sys.executable, str(gen_fig_script)], check=True)
+else:
+  print(f"\nNote: {gen_fig_script} not found; skipping external figure script.")
+
+png_files = sorted(figures_dir.glob("*.png"))
+print(f"Found {len(png_files)} PNG file(s) in {figures_dir}:")
+for p in png_files:
+  print(f"  - {p.name} ({p.stat().st_size / 1024:.1f} KB)")
+
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), dpi=300)
+
+if "merged_demo" in globals() and {
+    "group",
+    "jump_ht_pre_cm",
+    "jump_ht_post_cm",
+}.issubset(merged_demo.columns):
+  grp_means = (
+      merged_demo.groupby("group")[["jump_ht_pre_cm", "jump_ht_post_cm"]]
+      .mean()
+      .rename(index={1: "ACL Group (1)", 2: "Control Group (2)"})
+  )
+  x = np.arange(len(grp_means))
+  w = 0.35
+  axes[0].bar(
+      x - w / 2,
+      grp_means["jump_ht_pre_cm"],
+      width=w,
+      label="Pre-Fatigue",
+  )
+  axes[0].bar(
+      x + w / 2,
+      grp_means["jump_ht_post_cm"],
+      width=w,
+      label="Post-Fatigue",
+  )
+  axes[0].set_xticks(x)
+  axes[0].set_xticklabels(grp_means.index)
+  axes[0].set_ylabel("Jump Height (cm)")
+  axes[0].set_title("Jump Height Pre vs. Post Fatigue")
+  axes[0].legend(frameon=False)
+
+mixed_candidates = sorted(tables_dir.glob("*mixed*.csv"))
+if mixed_candidates:
+  mdf = pd.read_csv(mixed_candidates[0])
+  coef_col = next(
+      (c for c in ["coef", "Estimate", "beta", "effect"] if c in mdf.columns),
+      None,
+  )
+  term_col = next(
+      (
+          c
+          for c in ["feature", "term", "variable", "predictor"]
+          if c in mdf.columns
+      ),
+      None,
+  )
+  if coef_col and term_col:
+    top_m = (
+        mdf.assign(abs_coef=mdf[coef_col].abs())
+        .sort_values("abs_coef", ascending=False)
+        .head(10)
+        .iloc[::-1]
+    )
+    axes[1].barh(top_m[term_col].astype(str), top_m[coef_col])
+    axes[1].axvline(0, color="black", linewidth=0.8)
+    axes[1].set_xlabel(f"Effect ({coef_col})")
+    axes[1].set_title("Top 10 Mixed-Effects Terms")
+  else:
+    axes[1].text(
+        0.5,
+        0.5,
+        "Mixed-effects columns not matched",
+        ha="center",
+        va="center",
+    )
+    axes[1].set_axis_off()
+else:
+  axes[1].text(
+      0.5, 0.5, "No *mixed*.csv found in paper_tables/", ha="center", va="center"
+  )
+  axes[1].set_axis_off()
+
+plt.tight_layout()
+summary_fig_path = figures_dir / "fig_fatigue_and_mixed_effects_summary.png"
+plt.savefig(summary_fig_path, dpi=300)
+plt.close(fig)
+print(f"Saved {summary_fig_path}")
+
+csv_files = sorted(tables_dir.glob("*.csv"))
+print(f"\nAuditing {len(csv_files)} CSV table(s) in {tables_dir}:")
+for csv_p in csv_files:
+  tdf = pd.read_csv(csv_p)
+  na_count = int(tdf.isna().sum().sum())
+  float_cols = tdf.select_dtypes(include=["float", "float64"]).columns.tolist()
+  print(f"\n--- {csv_p.name} (rows={len(tdf)}, cols={len(tdf.columns)}, NaNs={na_count}) ---")
+  if float_cols:
+    for fc in float_cols:
+      vals = tdf[fc].dropna()
+      max_dec = max(
+          (
+              len(f"{v:.10f}".rstrip("0").split(".")[1])
+              if "." in f"{v:.10f}".rstrip("0")
+              else 0
+          )
+          for v in vals
+      )
+      print(f"  float col '{fc}': max decimals={max_dec}")
+  print(tdf.head(5).to_string(index=False))
+raise SystemExit
 
 # groups_oof = []
 # for train_idx, test_idx in outer_cv.split(X, y, groups):
